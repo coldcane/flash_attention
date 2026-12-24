@@ -89,54 +89,67 @@ static inline vfloat32m4_t rvv_exp(vfloat32m4_t x, size_t vl){
 // ---------------- matmul RVV（4 行寄存器分块） ----------------
 static void matmul_rvv(const float *A, const float *B, float *C, size_t M, size_t K, size_t N){
     const size_t TILE = 4;
-    size_t vl = __riscv_vsetvl_e32m4(N);
-    size_t i = 0;
-    for(; i + TILE <= M; i += TILE){
-        vfloat32m4_t acc0 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
-        vfloat32m4_t acc1 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
-        vfloat32m4_t acc2 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
-        vfloat32m4_t acc3 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
-        for(size_t k = 0; k < K; ++k){
-            const float *b_row = B + k * N;
-            vfloat32m4_t b_vec = __riscv_vle32_v_f32m4(b_row, vl);
-            acc0 = __riscv_vfmacc_vf_f32m4(acc0, A[(i + 0) * K + k], b_vec, vl);
-            acc1 = __riscv_vfmacc_vf_f32m4(acc1, A[(i + 1) * K + k], b_vec, vl);
-            acc2 = __riscv_vfmacc_vf_f32m4(acc2, A[(i + 2) * K + k], b_vec, vl);
-            acc3 = __riscv_vfmacc_vf_f32m4(acc3, A[(i + 3) * K + k], b_vec, vl);
+    size_t vl;
+    for(size_t j = 0; j < N; j += vl){
+        vl = __riscv_vsetvl_e32m4(N - j);
+        size_t i = 0;
+        for(; i + TILE <= M; i += TILE){
+            vfloat32m4_t acc0 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+            vfloat32m4_t acc1 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+            vfloat32m4_t acc2 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+            vfloat32m4_t acc3 = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+            for(size_t k = 0; k < K; ++k){
+                const float *b_row = B + k * N + j;
+                vfloat32m4_t b_vec = __riscv_vle32_v_f32m4(b_row, vl);
+                acc0 = __riscv_vfmacc_vf_f32m4(acc0, A[(i + 0) * K + k], b_vec, vl);
+                acc1 = __riscv_vfmacc_vf_f32m4(acc1, A[(i + 1) * K + k], b_vec, vl);
+                acc2 = __riscv_vfmacc_vf_f32m4(acc2, A[(i + 2) * K + k], b_vec, vl);
+                acc3 = __riscv_vfmacc_vf_f32m4(acc3, A[(i + 3) * K + k], b_vec, vl);
+            }
+            __riscv_vse32_v_f32m4(C + (i + 0) * N + j, acc0, vl);
+            __riscv_vse32_v_f32m4(C + (i + 1) * N + j, acc1, vl);
+            __riscv_vse32_v_f32m4(C + (i + 2) * N + j, acc2, vl);
+            __riscv_vse32_v_f32m4(C + (i + 3) * N + j, acc3, vl);
         }
-        __riscv_vse32_v_f32m4(C + (i + 0) * N, acc0, vl);
-        __riscv_vse32_v_f32m4(C + (i + 1) * N, acc1, vl);
-        __riscv_vse32_v_f32m4(C + (i + 2) * N, acc2, vl);
-        __riscv_vse32_v_f32m4(C + (i + 3) * N, acc3, vl);
-    }
-    for(; i < M; ++i){
-        vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
-        for(size_t k = 0; k < K; ++k){
-            const float *b_row = B + k * N;
-            vfloat32m4_t b_vec = __riscv_vle32_v_f32m4(b_row, vl);
-            acc = __riscv_vfmacc_vf_f32m4(acc, A[i * K + k], b_vec, vl);
+        for(; i < M; ++i){
+            vfloat32m4_t acc = __riscv_vfmv_v_f_f32m4(0.0f, vl);
+            for(size_t k = 0; k < K; ++k){
+                const float *b_row = B + k * N + j;
+                vfloat32m4_t b_vec = __riscv_vle32_v_f32m4(b_row, vl);
+                acc = __riscv_vfmacc_vf_f32m4(acc, A[i * K + k], b_vec, vl);
+            }
+            __riscv_vse32_v_f32m4(C + i * N + j, acc, vl);
         }
-        __riscv_vse32_v_f32m4(C + i * N, acc, vl);
     }
 }
 
 // ---------------- online softmax ----------------
-static vfloat32m4_t online_softmax_rvv(const float *online_input, float &online_max,
-                                       float &online_sum, float &alpha, size_t vl){
+static void online_softmax_rvv(const float *online_input, float *online_output,
+                               float &online_max, float &online_sum, float &alpha, size_t len){
     const float NEG_INF = -3.402823466e+38f;
-    vfloat32m4_t online_vec = __riscv_vle32_v_f32m4(online_input, vl);
-    vfloat32m1_t acc  = __riscv_vfmv_s_f_f32m1(NEG_INF, vl);
-    vfloat32m1_t vmax = __riscv_vfredmax_vs_f32m4_f32m1(online_vec, acc, vl);
-    float max_block = __riscv_vfmv_f_s_f32m1_f32(vmax);
+    float max_block = NEG_INF;
+    size_t vl;
+    for(size_t b = 0; b < len; b += vl){
+        vl = __riscv_vsetvl_e32m4(len - b);
+        vfloat32m4_t online_vec = __riscv_vle32_v_f32m4(online_input + b, vl);
+        vfloat32m1_t acc  = __riscv_vfmv_s_f_f32m1(max_block, vl);
+        vfloat32m1_t vmax = __riscv_vfredmax_vs_f32m4_f32m1(online_vec, acc, vl);
+        max_block = __riscv_vfmv_f_s_f32m1_f32(vmax);
+    }
     float max_new   = (online_max > max_block) ? online_max : max_block;
     alpha = (online_max > NEG_INF) ? exp_pade(online_max - max_new) : 0.0f;
     online_max = max_new;
-    online_vec = __riscv_vfsub_vf_f32m4(online_vec, max_new, vl);
-    vfloat32m4_t online_output = rvv_exp(online_vec, vl);
-    vfloat32m1_t zero_acc = __riscv_vfmv_s_f_f32m1(0.0f, vl);
-    vfloat32m1_t vsum = __riscv_vfredusum_vs_f32m4_f32m1(online_output, zero_acc, vl);
-    online_sum = online_sum * alpha + __riscv_vfmv_f_s_f32m1_f32(vsum);
-    return online_output;
+    online_sum *= alpha;
+    for(size_t b = 0; b < len; b += vl){
+        vl = __riscv_vsetvl_e32m4(len - b);
+        vfloat32m4_t online_vec = __riscv_vle32_v_f32m4(online_input + b, vl);
+        online_vec = __riscv_vfsub_vf_f32m4(online_vec, max_new, vl);
+        vfloat32m4_t p_vec = rvv_exp(online_vec, vl);
+        __riscv_vse32_v_f32m4(online_output + b, p_vec, vl);
+        vfloat32m1_t zero_acc = __riscv_vfmv_s_f_f32m1(0.0f, vl);
+        vfloat32m1_t vsum = __riscv_vfredusum_vs_f32m4_f32m1(p_vec, zero_acc, vl);
+        online_sum += __riscv_vfmv_f_s_f32m1_f32(vsum);
+    }
 }
 
 // ---------------- flash attention（fp32 内核，与 saturn lean 一致） ----------------
@@ -183,11 +196,7 @@ void flash_attention_rvv(const float *Q, const float *K, const float *V,
             }
 
             for(size_t a = 0; a < br; ++a)
-                for(size_t b = 0; b < bc; b += vl){
-                    vl = __riscv_vsetvl_e32m4(bc - b);
-                    vfloat32m4_t p = online_softmax_rvv(S_ij + a * bc + b, max_q[a], sum_q[a], alpha_row[a], vl);
-                    __riscv_vse32_v_f32m4(P_ij + a * bc + b, p, vl);
-                }
+                online_softmax_rvv(S_ij + a * bc, P_ij + a * bc, max_q[a], sum_q[a], alpha_row[a], bc);
 
             for(size_t a = 0; a < br; ++a){
                 float *o_row = O_i + a * d;

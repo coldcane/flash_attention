@@ -82,33 +82,36 @@ inline vfloat32m4_t rvv_exp(vfloat32m4_t x, size_t vl){
 
 //online_softmax算法
 //online_input部分矩阵；online_max运行最大值；online_sum运行和；alpha修正因子
-inline vfloat32m4_t online_softmax_rvv(const float *online_input, float &online_max, float &online_sum,float &alpha, size_t vl){
+inline void online_softmax_rvv(const float *online_input, float *online_output, float &online_max, float &online_sum, float &alpha, size_t len){
     //safe softmax
     //寻找最大值
-    float max_val = -INFINITY;
-    vfloat32m4_t online_vec = __riscv_vle32_v_f32m4(online_input, vl);
-
-    //求本块最大值
-    vfloat32m1_t acc  = __riscv_vfmv_s_f_f32m1(max_val,vl);
-    vfloat32m1_t vmax = __riscv_vfredmax_vs_f32m4_f32m1(online_vec, acc, vl);
-    float max_block   = __riscv_vfmv_f_s_f32m1_f32(vmax);
-    float max_new     = (online_max > max_block) ? online_max : max_block;
+    float max_block = -INFINITY;
+    size_t vl;
+    for (size_t b = 0; b < len; b += vl) {
+        vl = __riscv_vsetvl_e32m4(len - b);
+        vfloat32m4_t online_vec = __riscv_vle32_v_f32m4(online_input + b, vl);
+        vfloat32m1_t acc  = __riscv_vfmv_s_f_f32m1(max_block, vl);
+        vfloat32m1_t vmax = __riscv_vfredmax_vs_f32m4_f32m1(online_vec, acc, vl);
+        max_block = __riscv_vfmv_f_s_f32m1_f32(vmax);
+    }
+    float max_new = (online_max > max_block) ? online_max : max_block;
 
     //修正因子计算
     alpha = std::exp(online_max - max_new);//标量可以直接调用C++语言中的exp函数
     online_max = max_new;                  //新的最大值覆盖原最大值
+    online_sum *= alpha;
 
-    //safe softmax
-    online_vec = __riscv_vfsub_vf_f32m4(online_vec, max_new, vl);
-    vfloat32m4_t online_output = rvv_exp(online_vec, vl);//online_output是未进行归一化的输出
-
-    //求运行和，需要修正旧的运行和
-    vfloat32m1_t zero_acc = __riscv_vfmv_s_f_f32m1(0.0f, vl);
-    vfloat32m1_t vsum     = __riscv_vfredusum_vs_f32m4_f32m1(online_output, zero_acc, vl);
-    online_sum = online_sum * alpha + __riscv_vfmv_f_s_f32m1_f32(vsum);
-
-
-    return online_output;
+    //safe softmax + 求运行和
+    for (size_t b = 0; b < len; b += vl) {
+        vl = __riscv_vsetvl_e32m4(len - b);
+        vfloat32m4_t online_vec = __riscv_vle32_v_f32m4(online_input + b, vl);
+        online_vec = __riscv_vfsub_vf_f32m4(online_vec, max_new, vl);
+        vfloat32m4_t p_vec = rvv_exp(online_vec, vl);//online_output是未进行归一化的输出
+        __riscv_vse32_v_f32m4(online_output + b, p_vec, vl);
+        vfloat32m1_t zero_acc = __riscv_vfmv_s_f_f32m1(0.0f, vl);
+        vfloat32m1_t vsum     = __riscv_vfredusum_vs_f32m4_f32m1(p_vec, zero_acc, vl);
+        online_sum += __riscv_vfmv_f_s_f32m1_f32(vsum);
+    }
 }
 
 
@@ -171,11 +174,7 @@ inline void flash_attention_rvv (const float *Q, const float *K, const float *V,
 
                     //按行做online_softmax
                     for(size_t a = 0; a < br; ++a){
-                         for (size_t b = 0; b < bc; b += vl) {                 // ← 新增内层循环
-                            vl = __riscv_vsetvl_e32m4(bc - b);                 // ← 每块算合法 vl（≤16）
-                            vfloat32m4_t p = online_softmax_rvv(S_ij.data() + a * bc + b, max_q[a], sum_q[a], alpha_row[a], vl);         
-                            __riscv_vse32_v_f32m4(P_ij.data() + a * bc + b, p, vl);
-                        }
+                        online_softmax_rvv(S_ij.data() + a * bc, P_ij.data() + a * bc, max_q[a], sum_q[a], alpha_row[a], bc);
                     }
 
                     //O_i修正和累加
