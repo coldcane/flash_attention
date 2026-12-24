@@ -12,36 +12,39 @@
 //与 flash_attention.cpp 的 matmul_rvv 逐行对应，仅把 e32/m4/f32m4 换成 e16/m4/f16m4
 static void matmul_rvv_f16(const _Float16 *A, const _Float16 *B, _Float16 *C, size_t M, size_t K, size_t N){
     const size_t TILE = 4;                      // 一次 4 行
-    size_t vl = __riscv_vsetvl_e16m4(N);        // N=bc≤64 恒满宽
-    size_t i = 0;
-    //完整 4 行块：GCC 禁止 RVV 类型作数组元素，故用 4 个命名累加器（即 acc[0..3]）
-    for(; i + TILE <= M; i += TILE){
-        vfloat16m4_t acc0 = __riscv_vfmv_v_f_f16m4(0.0f, vl);
-        vfloat16m4_t acc1 = __riscv_vfmv_v_f_f16m4(0.0f, vl);
-        vfloat16m4_t acc2 = __riscv_vfmv_v_f_f16m4(0.0f, vl);
-        vfloat16m4_t acc3 = __riscv_vfmv_v_f_f16m4(0.0f, vl);
-        for(size_t k = 0; k < K; ++k){          // 沿 K 维累加，结果留在寄存器
-            const _Float16 *b_row = B + k * N;
-            vfloat16m4_t b_vec = __riscv_vle16_v_f16m4(b_row, vl);
-            acc0 = __riscv_vfmacc_vf_f16m4(acc0, A[(i + 0) * K + k], b_vec, vl);
-            acc1 = __riscv_vfmacc_vf_f16m4(acc1, A[(i + 1) * K + k], b_vec, vl);
-            acc2 = __riscv_vfmacc_vf_f16m4(acc2, A[(i + 2) * K + k], b_vec, vl);
-            acc3 = __riscv_vfmacc_vf_f16m4(acc3, A[(i + 3) * K + k], b_vec, vl);
+    size_t vl;
+    for(size_t j = 0; j < N; j += vl){
+        vl = __riscv_vsetvl_e16m4(N - j);
+        size_t i = 0;
+        //完整 4 行块：GCC 禁止 RVV 类型作数组元素，故用 4 个命名累加器（即 acc[0..3]）
+        for(; i + TILE <= M; i += TILE){
+            vfloat16m4_t acc0 = __riscv_vfmv_v_f_f16m4(0.0f, vl);
+            vfloat16m4_t acc1 = __riscv_vfmv_v_f_f16m4(0.0f, vl);
+            vfloat16m4_t acc2 = __riscv_vfmv_v_f_f16m4(0.0f, vl);
+            vfloat16m4_t acc3 = __riscv_vfmv_v_f_f16m4(0.0f, vl);
+            for(size_t k = 0; k < K; ++k){          // 沿 K 维累加，结果留在寄存器
+                const _Float16 *b_row = B + k * N + j;
+                vfloat16m4_t b_vec = __riscv_vle16_v_f16m4(b_row, vl);
+                acc0 = __riscv_vfmacc_vf_f16m4(acc0, A[(i + 0) * K + k], b_vec, vl);
+                acc1 = __riscv_vfmacc_vf_f16m4(acc1, A[(i + 1) * K + k], b_vec, vl);
+                acc2 = __riscv_vfmacc_vf_f16m4(acc2, A[(i + 2) * K + k], b_vec, vl);
+                acc3 = __riscv_vfmacc_vf_f16m4(acc3, A[(i + 3) * K + k], b_vec, vl);
+            }
+            __riscv_vse16_v_f16m4(C + (i + 0) * N + j, acc0, vl);
+            __riscv_vse16_v_f16m4(C + (i + 1) * N + j, acc1, vl);
+            __riscv_vse16_v_f16m4(C + (i + 2) * N + j, acc2, vl);
+            __riscv_vse16_v_f16m4(C + (i + 3) * N + j, acc3, vl);
         }
-        __riscv_vse16_v_f16m4(C + (i + 0) * N, acc0, vl);
-        __riscv_vse16_v_f16m4(C + (i + 1) * N, acc1, vl);
-        __riscv_vse16_v_f16m4(C + (i + 2) * N, acc2, vl);
-        __riscv_vse16_v_f16m4(C + (i + 3) * N, acc3, vl);
-    }
-    //尾部 0~3 行：逐行点积
-    for(; i < M; ++i){
-        vfloat16m4_t acc = __riscv_vfmv_v_f_f16m4(0.0f, vl);
-        for(size_t k = 0; k < K; ++k){
-            const _Float16 *b_row = B + k * N;
-            vfloat16m4_t b_vec = __riscv_vle16_v_f16m4(b_row, vl);
-            acc = __riscv_vfmacc_vf_f16m4(acc, A[i * K + k], b_vec, vl);
+        //尾部 0~3 行：逐行点积
+        for(; i < M; ++i){
+            vfloat16m4_t acc = __riscv_vfmv_v_f_f16m4(0.0f, vl);
+            for(size_t k = 0; k < K; ++k){
+                const _Float16 *b_row = B + k * N + j;
+                vfloat16m4_t b_vec = __riscv_vle16_v_f16m4(b_row, vl);
+                acc = __riscv_vfmacc_vf_f16m4(acc, A[i * K + k], b_vec, vl);
+            }
+            __riscv_vse16_v_f16m4(C + i * N + j, acc, vl);
         }
-        __riscv_vse16_v_f16m4(C + i * N, acc, vl);
     }
 }
 
@@ -91,38 +94,37 @@ inline vfloat16m4_t rvv_exp_f16(vfloat16m4_t x, size_t vl){
 //online_input部分矩阵；online_max运行最大值；online_sum运行和；alpha修正因子
 //三个行级运行量保持 float：它们跨 tile 累积，放 fp16 会随 tile 数漂移。
 //返回值是 fp16 的未归一化概率 P，直接喂给后面的 P·V（中间不再出现 fp32 向量）。
-inline vfloat16m4_t online_softmax_f16(const _Float16 *online_input, float &online_max, float &online_sum, float &alpha, size_t vl){
+inline void online_softmax_f16(const _Float16 *online_input, _Float16 *online_output, float &online_max, float &online_sum, float &alpha, size_t len){
     //safe softmax
     //寻找最大值（max 只做比较，fp16 精确，与 fp32 路径给出同一个结果）
     const float NEG_INF = -INFINITY;
-    vfloat16m4_t online_vec = __riscv_vle16_v_f16m4(online_input, vl);
-
-    //求本块最大值
-    vfloat16m1_t acc  = __riscv_vfmv_s_f_f16m1((_Float16)NEG_INF, vl);
-    vfloat16m1_t vmax = __riscv_vfredmax_vs_f16m4_f16m1(online_vec, acc, vl);
-    float max_block   = (float)__riscv_vfmv_f_s_f16m1_f16(vmax);
+    float max_block = NEG_INF;
+    size_t vl;
+    for (size_t b = 0; b < len; b += vl) {
+        vl = __riscv_vsetvl_e16m4(len - b);
+        vfloat16m4_t online_vec = __riscv_vle16_v_f16m4(online_input + b, vl);
+        vfloat16m1_t acc  = __riscv_vfmv_s_f_f16m1((_Float16)max_block, vl);
+        vfloat16m1_t vmax = __riscv_vfredmax_vs_f16m4_f16m1(online_vec, acc, vl);
+        max_block = (float)__riscv_vfmv_f_s_f16m1_f16(vmax);
+    }
     float max_new     = (online_max > max_block) ? online_max : max_block;
 
     //修正因子计算
     alpha = std::exp(online_max - max_new);//标量可以直接调用C++语言中的exp函数
     online_max = max_new;                  //新的最大值覆盖原最大值
+    online_sum *= alpha;
 
-    //safe softmax
-    online_vec = __riscv_vfsub_vf_f16m4(online_vec, (_Float16)max_new, vl);
-    vfloat16m4_t online_output = rvv_exp_f16(online_vec, vl);//online_output是未进行归一化的输出
-
-    //求运行和，需要修正旧的运行和
-    //加宽归约求和：加数位宽仍是 fp16（不影响元素吞吐），但累加在 fp32 下做，
-    //免得 64 项在 fp16 里累加的舍入误差随 tile 数累积成系统性漂移。
-    //若工具链没有 vfwredusum，退回普通 fp16 归约即可：
-    //  vfloat16m1_t vsum = __riscv_vfredusum_vs_f16m4_f16m1(online_output, __riscv_vfmv_s_f_f16m1((_Float16)0.0f, vl), vl);
-    //  online_sum = online_sum * alpha + (float)__riscv_vfmv_f_s_f16m1_f16(vsum);
-    vfloat32m1_t zero_acc = __riscv_vfmv_s_f_f32m1(0.0f, vl);
-    vfloat32m1_t vsum     = __riscv_vfwredusum_vs_f16m4_f32m1(online_output, zero_acc, vl);
-    online_sum = online_sum * alpha + __riscv_vfmv_f_s_f32m1_f32(vsum);
-
-
-    return online_output;
+    //safe softmax + 求运行和
+    for (size_t b = 0; b < len; b += vl) {
+        vl = __riscv_vsetvl_e16m4(len - b);
+        vfloat16m4_t online_vec = __riscv_vle16_v_f16m4(online_input + b, vl);
+        online_vec = __riscv_vfsub_vf_f16m4(online_vec, (_Float16)max_new, vl);
+        vfloat16m4_t p_vec = rvv_exp_f16(online_vec, vl);//online_output是未进行归一化的输出
+        __riscv_vse16_v_f16m4(online_output + b, p_vec, vl);
+        vfloat32m1_t zero_acc = __riscv_vfmv_s_f_f32m1(0.0f, vl);
+        vfloat32m1_t vsum     = __riscv_vfwredusum_vs_f16m4_f32m1(p_vec, zero_acc, vl);
+        online_sum += __riscv_vfmv_f_s_f32m1_f32(vsum);
+    }
 }
 
 
@@ -189,11 +191,7 @@ void flash_attention_fp16_rvv (const _Float16 *Q, const _Float16 *K, const _Floa
 
                     //按行做online_softmax
                     for(size_t a = 0; a < br; ++a){
-                         for (size_t b = 0; b < bc; b += vl) {
-                            vl = __riscv_vsetvl_e16m4(bc - b);
-                            vfloat16m4_t p = online_softmax_f16(S_ij.data() + a * bc + b, max_q[a], sum_q[a], alpha_row[a], vl);
-                            __riscv_vse16_v_f16m4(P_ij.data() + a * bc + b, p, vl);
-                        }
+                        online_softmax_f16(S_ij.data() + a * bc, P_ij.data() + a * bc, max_q[a], sum_q[a], alpha_row[a], bc);
                     }
 
                     //O_i修正和累加
